@@ -161,6 +161,26 @@ func anyPathHasDeprecatedCredentials(pathDefaults Path, paths map[string]*Option
 	return false
 }
 
+func rtspDigestEnabled(conf *Conf) bool {
+	return conf.RTSP && slices.Contains(conf.RTSPAuthMethods, RTSPAuthMethod(auth.MethodDigestMD5))
+}
+
+func validateInternalAuthCredentials(user HashableCredential, pass HashableCredential, digest bool) error {
+	if user == "" {
+		return fmt.Errorf("empty usernames are not supported")
+	}
+
+	if user == "any" && pass != "" {
+		return fmt.Errorf("using a password with 'any' user is not supported")
+	}
+
+	if digest && (user.IsHashed() || pass.IsHashed()) {
+		return fmt.Errorf("when RTSP digest is enabled, hashed credentials cannot be used")
+	}
+
+	return nil
+}
+
 func deepClone(rv reflect.Value) reflect.Value {
 	switch rv.Kind() {
 	case reflect.Pointer:
@@ -283,7 +303,6 @@ type Conf struct {
 	AuthJWTInHTTPQuery        *bool                        `json:"authJWTInHTTPQuery,omitempty" deprecated:"true"`
 	AuthJWTIssuer             string                       `json:"authJWTIssuer"`
 	AuthJWTAudience           string                       `json:"authJWTAudience"`
-	AuthInternalUsersComputed []AuthInternalUser           `json:"-"` // filled by Validate()
 
 	// Control API
 	API               bool       `json:"api"`
@@ -437,9 +456,10 @@ type Conf struct {
 	PathDefaults Path `json:"pathDefaults"`
 
 	// Paths
-	OptionalPaths            map[string]*OptionalPath `json:"paths"`
-	Paths                    map[string]*Path         `json:"-"` // filled by Validate()
-	HasDeprecatedCredentials bool                     `json:"-"` // filled by Validate()
+	OptionalPaths map[string]*OptionalPath `json:"paths"`
+	Paths         map[string]*Path         `json:"-"` // filled by Validate()
+
+	HasDeprecatedCredentials bool `json:"-"` // filled by Validate()
 }
 
 func (conf *Conf) setDefaults() {
@@ -684,33 +704,16 @@ func (conf *Conf) validate(l logger.Writer) error {
 				"(publishUser, publishPass, publishIPs, readUser, readPass, readIPs) cannot be used together")
 		}
 
+		notice := "These have been replaced by 'authInternalUsers'"
+		if conf.AuthMethod != AuthMethodInternal {
+			notice = "These are ignored with 'authMethod: " + string(conf.AuthMethod) + "'"
+		}
 		l.Log(logger.Warn, "you are using one or more authentication-related deprecated parameters "+
-			"(publishUser, publishPass, publishIPs, readUser, readPass, readIPs). "+
-			"These have been replaced by 'authInternalUsers'")
+			"(publishUser, publishPass, publishIPs, readUser, readPass, readIPs). %s", notice)
 
 		conf.HasDeprecatedCredentials = true
-
-		conf.AuthInternalUsersComputed = []AuthInternalUser{
-			{
-				User: "any",
-				IPs:  IPNetworks{mustParseCIDR("127.0.0.1/32"), mustParseCIDR("::1/128")},
-				Permissions: []AuthInternalUserPermission{
-					{
-						Action: AuthActionAPI,
-					},
-					{
-						Action: AuthActionMetrics,
-					},
-					{
-						Action: AuthActionPprof,
-					},
-				},
-			},
-		}
 	} else {
 		conf.HasDeprecatedCredentials = false
-
-		conf.AuthInternalUsersComputed = conf.AuthInternalUsers
 	}
 
 	// Control API (deprecated params)
@@ -815,6 +818,131 @@ func (conf *Conf) validate(l logger.Writer) error {
 	if conf.ServerKey != nil {
 		l.Log(logger.Warn, "parameter 'serverKey' is deprecated and has been replaced with 'rtspServerKey'")
 		conf.RTSPServerKey = *conf.ServerKey
+	}
+
+	// RTSP server
+
+	digest := rtspDigestEnabled(conf)
+
+	if conf.RTSP {
+		if conf.RTSPEncryption == EncryptionNo || conf.RTSPEncryption == EncryptionOptional {
+			if conf.RTSPAddress == "" {
+				return fmt.Errorf("'rtspAddress' must be set when RTSP is enabled and RTSP encryption is 'no' or 'optional'")
+			}
+
+			if _, ok := conf.RTSPTransports[gortsplib.ProtocolUDP]; ok {
+				if conf.RTPAddress == "" {
+					return fmt.Errorf("'rtpAddress' must be set when UDP is enabled and RTSP encryption is 'no' or 'optional'")
+				}
+				if conf.RTCPAddress == "" {
+					return fmt.Errorf("'rtcpAddress' must be set when UDP is enabled and RTSP encryption is 'no' or 'optional'")
+				}
+			}
+
+			if _, ok := conf.RTSPTransports[gortsplib.ProtocolUDPMulticast]; ok {
+				if conf.MulticastIPRange == "" {
+					return fmt.Errorf("'multicastIPRange' must be set when UDP multicast is enabled" +
+						" and RTSP encryption is 'no' or 'optional'")
+				}
+				if conf.MulticastRTPPort == 0 {
+					return fmt.Errorf("'multicastRTPPort' must be set when UDP multicast is enabled" +
+						" and RTSP encryption is 'no' or 'optional'")
+				}
+				if conf.MulticastRTCPPort == 0 {
+					return fmt.Errorf("'multicastRTCPPort' must be set when UDP multicast is enabled" +
+						" and RTSP encryption is 'no' or 'optional'")
+				}
+			}
+		}
+
+		if conf.RTSPEncryption == EncryptionOptional || conf.RTSPEncryption == EncryptionStrict {
+			if conf.RTSPSAddress == "" {
+				return fmt.Errorf("'rtspsAddress' must be set when RTSP is enabled and RTSP encryption is 'optional' or 'strict'")
+			}
+
+			if _, ok := conf.RTSPTransports[gortsplib.ProtocolUDP]; ok {
+				if conf.SRTPAddress == "" {
+					return fmt.Errorf("'srtpAddress' must be set when UDP is enabled" +
+						" and RTSP encryption is 'optional' or 'strict'")
+				}
+				if conf.SRTCPAddress == "" {
+					return fmt.Errorf("'srtcpAddress' must be set when UDP is enabled" +
+						" and RTSP encryption is 'optional' or 'strict'")
+				}
+			}
+
+			if _, ok := conf.RTSPTransports[gortsplib.ProtocolUDPMulticast]; ok {
+				if conf.MulticastIPRange == "" {
+					return fmt.Errorf("'multicastIPRange' must be set when UDP multicast is enabled" +
+						" and RTSP encryption is 'optional' or 'strict'")
+				}
+				if conf.MulticastSRTPPort == 0 {
+					return fmt.Errorf("'multicastSRTPPort' must be set when UDP multicast is enabled" +
+						" and RTSP encryption is 'optional' or 'strict'")
+				}
+				if conf.MulticastSRTCPPort == 0 {
+					return fmt.Errorf("'multicastSRTCPPort' must be set when UDP multicast is enabled" +
+						" and RTSP encryption is 'optional' or 'strict'")
+				}
+			}
+		}
+
+		if len(conf.RTSPAuthMethods) == 0 {
+			return fmt.Errorf("at least one 'rtspAuthMethods' must be provided")
+		}
+
+		if digest && conf.AuthMethod != AuthMethodInternal {
+			return fmt.Errorf("when RTSP digest is enabled, the only supported auth method is 'internal'")
+		}
+	}
+
+	// Authentication
+	// moved after RTSP server because rtspDigestEnabled depends on it
+
+	for _, u := range conf.AuthInternalUsers {
+		if err := checkNotRedacted(string(u.Pass)); err != nil {
+			return fmt.Errorf("'pass' %w", err)
+		}
+	}
+
+	if conf.AuthMethod == AuthMethodInternal && !conf.HasDeprecatedCredentials {
+		for _, u := range conf.AuthInternalUsers {
+			if err := validateInternalAuthCredentials(u.User, u.Pass, digest); err != nil {
+				return err
+			}
+		}
+	}
+
+	switch conf.AuthMethod {
+	case AuthMethodHTTP:
+		if conf.AuthHTTPAddress == "" {
+			return fmt.Errorf("'authHTTPAddress' is empty")
+		}
+
+		if conf.AuthHTTPAddress != "" &&
+			!strings.HasPrefix(conf.AuthHTTPAddress, "http://") &&
+			!strings.HasPrefix(conf.AuthHTTPAddress, "https://") {
+			return fmt.Errorf("'externalAuthenticationURL' must be a HTTP URL")
+		}
+
+	case AuthMethodJWT:
+		if conf.AuthJWTJWKS == "" {
+			return fmt.Errorf("'authJWTJWKS' is empty")
+		}
+
+		if conf.AuthJWTJWKS != "" &&
+			!strings.HasPrefix(conf.AuthJWTJWKS, "http://") &&
+			!strings.HasPrefix(conf.AuthJWTJWKS, "https://") {
+			return fmt.Errorf("'authJWTJWKS' must be a HTTP URL")
+		}
+
+		if conf.AuthJWTClaimKey == "" {
+			return fmt.Errorf("'authJWTClaimKey' is empty")
+		}
+	}
+
+	if conf.AuthJWTInHTTPQuery != nil {
+		l.Log(logger.Warn, "parameter 'authJWTInHTTPQuery' is deprecated and will be removed in a future release")
 	}
 
 	// RTMP (deprecated params)
@@ -982,6 +1110,8 @@ func (conf *Conf) validate(l logger.Writer) error {
 		}
 	}
 
+	// MoQ server (deprecated params)
+
 	if conf.MoQHTTPS2Address != nil {
 		l.Log(logger.Warn, "parameter 'moqHTTPS2Address' is deprecated "+
 			"and has been replaced with 'moqHTTP2Address'")
@@ -993,6 +1123,8 @@ func (conf *Conf) validate(l logger.Writer) error {
 			"and has been replaced with 'moqHTTP3Address'")
 		conf.MoQHTTP3Address = *conf.MoQHTTPS3Address
 	}
+
+	// MoQ server
 
 	if conf.MoQ && conf.MoQQUICAddress == "" {
 		return fmt.Errorf("'moqQUICAddress' must be set when MoQ is enabled")
@@ -1054,8 +1186,9 @@ func (conf *Conf) validate(l logger.Writer) error {
 	}
 
 	conf.Paths = make(map[string]*Path)
+	pathNames := sortedKeys(conf.OptionalPaths)
 
-	for _, name := range sortedKeys(conf.OptionalPaths) {
+	for _, name := range pathNames {
 		optional := conf.OptionalPaths[name]
 		if optional == nil {
 			optional = &OptionalPath{
@@ -1068,145 +1201,10 @@ func (conf *Conf) validate(l logger.Writer) error {
 		conf.Paths[name] = pconf
 	}
 
-	for _, name := range sortedKeys(conf.OptionalPaths) {
-		err := conf.Paths[name].validate(conf, name, l)
+	for _, name := range pathNames {
+		err := conf.Paths[name].validate(conf, name, digest, l)
 		if err != nil {
 			return err
-		}
-	}
-
-	// Authentication
-	// (moved after Path.validate since it can change AuthInternalUsersComputed)
-
-	for _, u := range conf.AuthInternalUsersComputed {
-		if err := checkNotRedacted(string(u.Pass)); err != nil {
-			return fmt.Errorf("'pass' %w", err)
-		}
-	}
-
-	switch conf.AuthMethod {
-	case AuthMethodInternal:
-		for _, u := range conf.AuthInternalUsersComputed {
-			// https://github.com/bluenviron/gortsplib/blob/55556f1ecfa2bd51b29fe14eddd70512a0361cbd/server_conn.go#L155-L156
-			if u.User == "" {
-				return fmt.Errorf("empty usernames are not supported")
-			}
-
-			if u.User == "any" && u.Pass != "" {
-				return fmt.Errorf("using a password with 'any' user is not supported")
-			}
-		}
-
-	case AuthMethodHTTP:
-		if conf.AuthHTTPAddress == "" {
-			return fmt.Errorf("'authHTTPAddress' is empty")
-		}
-
-		if conf.AuthHTTPAddress != "" &&
-			!strings.HasPrefix(conf.AuthHTTPAddress, "http://") &&
-			!strings.HasPrefix(conf.AuthHTTPAddress, "https://") {
-			return fmt.Errorf("'externalAuthenticationURL' must be a HTTP URL")
-		}
-
-	case AuthMethodJWT:
-		if conf.AuthJWTJWKS == "" {
-			return fmt.Errorf("'authJWTJWKS' is empty")
-		}
-
-		if conf.AuthJWTJWKS != "" &&
-			!strings.HasPrefix(conf.AuthJWTJWKS, "http://") &&
-			!strings.HasPrefix(conf.AuthJWTJWKS, "https://") {
-			return fmt.Errorf("'authJWTJWKS' must be a HTTP URL")
-		}
-
-		if conf.AuthJWTClaimKey == "" {
-			return fmt.Errorf("'authJWTClaimKey' is empty")
-		}
-	}
-
-	if conf.AuthJWTInHTTPQuery != nil {
-		l.Log(logger.Warn, "parameter 'authJWTInHTTPQuery' is deprecated and will be removed in a future release")
-	}
-
-	// RTSP server
-	// (moved after authentication validation since it depends on AuthInternalUsersComputed)
-
-	if conf.RTSP {
-		if conf.RTSPEncryption == EncryptionNo || conf.RTSPEncryption == EncryptionOptional {
-			if conf.RTSPAddress == "" {
-				return fmt.Errorf("'rtspAddress' must be set when RTSP is enabled and RTSP encryption is 'no' or 'optional'")
-			}
-
-			if _, ok := conf.RTSPTransports[gortsplib.ProtocolUDP]; ok {
-				if conf.RTPAddress == "" {
-					return fmt.Errorf("'rtpAddress' must be set when UDP is enabled and RTSP encryption is 'no' or 'optional'")
-				}
-				if conf.RTCPAddress == "" {
-					return fmt.Errorf("'rtcpAddress' must be set when UDP is enabled and RTSP encryption is 'no' or 'optional'")
-				}
-			}
-
-			if _, ok := conf.RTSPTransports[gortsplib.ProtocolUDPMulticast]; ok {
-				if conf.MulticastIPRange == "" {
-					return fmt.Errorf("'multicastIPRange' must be set when UDP multicast is enabled" +
-						" and RTSP encryption is 'no' or 'optional'")
-				}
-				if conf.MulticastRTPPort == 0 {
-					return fmt.Errorf("'multicastRTPPort' must be set when UDP multicast is enabled" +
-						" and RTSP encryption is 'no' or 'optional'")
-				}
-				if conf.MulticastRTCPPort == 0 {
-					return fmt.Errorf("'multicastRTCPPort' must be set when UDP multicast is enabled" +
-						" and RTSP encryption is 'no' or 'optional'")
-				}
-			}
-		}
-
-		if conf.RTSPEncryption == EncryptionOptional || conf.RTSPEncryption == EncryptionStrict {
-			if conf.RTSPSAddress == "" {
-				return fmt.Errorf("'rtspsAddress' must be set when RTSP is enabled and RTSP encryption is 'optional' or 'strict'")
-			}
-
-			if _, ok := conf.RTSPTransports[gortsplib.ProtocolUDP]; ok {
-				if conf.SRTPAddress == "" {
-					return fmt.Errorf("'srtpAddress' must be set when UDP is enabled" +
-						" and RTSP encryption is 'optional' or 'strict'")
-				}
-				if conf.SRTCPAddress == "" {
-					return fmt.Errorf("'srtcpAddress' must be set when UDP is enabled" +
-						" and RTSP encryption is 'optional' or 'strict'")
-				}
-			}
-
-			if _, ok := conf.RTSPTransports[gortsplib.ProtocolUDPMulticast]; ok {
-				if conf.MulticastIPRange == "" {
-					return fmt.Errorf("'multicastIPRange' must be set when UDP multicast is enabled" +
-						" and RTSP encryption is 'optional' or 'strict'")
-				}
-				if conf.MulticastSRTPPort == 0 {
-					return fmt.Errorf("'multicastSRTPPort' must be set when UDP multicast is enabled" +
-						" and RTSP encryption is 'optional' or 'strict'")
-				}
-				if conf.MulticastSRTCPPort == 0 {
-					return fmt.Errorf("'multicastSRTCPPort' must be set when UDP multicast is enabled" +
-						" and RTSP encryption is 'optional' or 'strict'")
-				}
-			}
-		}
-
-		if len(conf.RTSPAuthMethods) == 0 {
-			return fmt.Errorf("at least one 'rtspAuthMethods' must be provided")
-		}
-
-		if slices.Contains(conf.RTSPAuthMethods, RTSPAuthMethod(auth.MethodDigestMD5)) {
-			if conf.AuthMethod != AuthMethodInternal {
-				return fmt.Errorf("when RTSP digest is enabled, the only supported auth method is 'internal'")
-			}
-			for _, user := range conf.AuthInternalUsersComputed {
-				if user.User.IsHashed() || user.Pass.IsHashed() {
-					return fmt.Errorf("when RTSP digest is enabled, hashed credentials cannot be used")
-				}
-			}
 		}
 	}
 
